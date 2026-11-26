@@ -1,0 +1,116 @@
+name: Build unsigned iOS IPA
+
+# DeepStudent has no committed iOS project (mobile/BUILD.md: ios/ is generated
+# on demand by `npx cap add ios`). This builds the Capacitor iOS shell from the
+# mobile/ web bundle on a macOS runner and packages an unsigned .ipa for
+# Sideloadly. Nothing here is signed: re-signing happens on the phone side.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: 'Upstream repo (owner/repo) - a fork does not carry upstream tags'
+        required: true
+        default: 'helixnow/deep-student'
+        type: string
+      source_ref:
+        description: 'Git ref (release tag or branch) to build'
+        required: true
+        default: 'v0.20.9'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Tool versions
+        run: |
+          node -v
+          npm -v
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          ls /Applications | grep -i xcode || true
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci --no-audit --no-fund
+
+      - name: Build mobile web bundle
+        working-directory: mobile
+        run: npm run build
+
+      - name: Inspect web bundle
+        working-directory: mobile
+        run: |
+          ls -la dist | head -20
+          if [ -f dist/index.html ]; then echo "index.html present"; else echo "MISSING dist/index.html"; exit 1; fi
+
+      - name: Add iOS platform and sync
+        working-directory: mobile
+        run: |
+          npx cap add ios
+          npx cap sync ios
+          ls -la ios
+
+      - name: Build unsigned .app
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          PROJ="$(find ios -maxdepth 3 -name '*.xcodeproj' | head -n 1)"
+          echo "Project: $PROJ"
+          test -n "$PROJ"
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -quiet \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          PRODUCTS="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos"
+          ls -la "$PRODUCTS"
+          APP="$(find "$PRODUCTS" -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "Product: $APP"
+          test -n "$APP"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry deep-student-unsigned.ipa Payload
+          ls -lh deep-student-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-student-unsigned-ipa
+          path: ${{ runner.temp }}/deep-student-unsigned.ipa
+          retention-days: 14
